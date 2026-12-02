@@ -173,8 +173,12 @@ def main():
                   f"val macro-F1 {f1:.3f}")
 
     model.load_state_dict(best_state)
-    Fte_mir = norm(features(mirror(X[te])))
-    prob = 0.5 * (predict(Fte) + predict(Fte_mir))
+    crops = [(0, 31), (2, 29), (0, 28), (3, 31)]
+    prob = 0
+    for a, b in crops:
+        Xc = X[te][:, np.linspace(a, b, 32).round().astype(int)]
+        prob = prob + 0.5 * (predict(norm(features(Xc))) + predict(norm(features(mirror(Xc)))))
+    prob = prob / len(crops)
     pred = prob.argmax(1)
     yte = y[te]
     present = sorted(set(yte) | set(pred))
