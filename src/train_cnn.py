@@ -1,7 +1,8 @@
 # Trains 1D-CNN on 10 ASL signs for model comparison
-#Run after preprocess.py, from the project root:    python src/train_cnn.py
+# Run after preprocess.py, from the src/ folder:    python train_cnn.py
 
 import json
+import os
 import numpy as np
 from sklearn.metrics import accuracy_score, f1_score, classification_report, confusion_matrix
 
@@ -191,13 +192,13 @@ def main():
     print("\n" + header)
     print(report)
 
-    with open("src/cnn_classification_report.txt", "w") as fh:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cnn_classification_report.txt"), "w") as fh:
         fh.write(header + "\n" + report)
 
     cm = confusion_matrix(yte, pred, labels=present)
     np.savetxt("cnn_confusion_matrix.csv", cm, fmt="%d", delimiter=",", header=",".join(names), comments="")
     torch.save({"state": best_state, "mu": mu, "sd": sd, "labels": labels}, "cnn_model.pt")
-    print("saved cnn_model.pt, cnn_confusion_matrix.csv, src/cnn_classification_report.txt")
+    print("saved cnn_model.pt, cnn_confusion_matrix.csv, cnn_classification_report.txt")
 
 
 if __name__ == "__main__":
