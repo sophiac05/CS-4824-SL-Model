@@ -1,10 +1,9 @@
 """
-train_conformer.py  -  low-memory 1D-CNN + Transformer (Conformer) encoder on 50 ASL signs (3D).
+train_conformer.py  -  memory-streaming Multi-Branch 3D Conformer on all 250 Kaggle ASL signs.
 
 Run from src/:
     python train_conformer.py
 """
-import gc
 import json
 import os
 import time
@@ -13,32 +12,25 @@ import torch
 import torch.nn as nn
 from sklearn.metrics import accuracy_score, f1_score, classification_report, confusion_matrix
 
-TARGET_SIGNS = [
-    # Original 10
-    "hello", "thankyou", "please", "yes", "no",
-    "drink", "look", "wait", "cat", "pizza",
-    # Greetings & people (8)
-    "sorry", "fine", "mom", "dad", "friend", "family", "boy", "girl",
-    # Core verbs (12)
-    "want", "need", "like", "love", "help", "go",
-    "come", "eat", "see", "play", "sleep", "stop",
-    # Questions (5)
-    "what", "where", "who", "why", "how",
-    # States & modifiers (8)
-    "good", "bad", "happy", "sad", "hungry", "thirsty", "tired", "more",
-    # Time & everyday nouns (7)
-    "now", "later", "today", "water", "dog", "home", "bathroom",
-]
-
 SEED = 0
 EPOCHS = 65
 BATCH = 64
 LR = 2.5e-3
 DIM = 256
-MAX_THREADS = 4     # prevents PyTorch from starving Windows / VS Code UI
+MAX_THREADS = 4     # keeps Windows UI responsive during CPU training
 MIXUP_PROB = 0.5
 MIXUP_ALPHA = 0.2
-NOSE_IDX = 52
+NOSE_IDX = 52       # nose tip in the 124-landmark layout
+
+# Directed parent -> child bone edges along the 21-point MediaPipe hand skeleton
+BONE_PARENTS = [0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 0, 13, 14, 15, 0, 17, 18, 19]
+BONE_CHILDREN = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+
+# Feature slice widths produced by features_3d_torch()
+LH_DIM = 379
+RH_DIM = 379
+PF_DIM = 740
+TOTAL_FEAT_DIM = LH_DIM + RH_DIM + PF_DIM  # 1,504
 
 
 def split_signers(pid, seed, test_frac=0.2, val_frac=0.15):
@@ -51,7 +43,35 @@ def split_signers(pid, seed, test_frac=0.2, val_frac=0.15):
     return ~(test_mask | val_mask), val_mask, test_mask
 
 
+def repair_short_gaps(x, max_gap=3):
+    """Linearly interpolate brief 1-3 frame zero-filled dropouts per landmark in x: (T, 124, 3)."""
+    out = x.copy()
+    valid = (np.abs(out).sum(axis=-1) > 0)  # (T, 124)
+    has_missing = ~valid.all(axis=0)
+    has_enough = valid.sum(axis=0) >= 2
+    cols = np.flatnonzero(has_missing & has_enough)
+    if len(cols) == 0:
+        return out
+
+    t_grid = np.arange(out.shape[0])
+    for j in cols:
+        v = valid[:, j]
+        v_idx = t_grid[v]
+        # Only fill interior gaps of length <= max_gap so long absences stay 0
+        m_idx = t_grid[(~v) & (t_grid > v_idx[0]) & (t_grid < v_idx[-1])]
+        if len(m_idx) == 0:
+            continue
+        pos = np.searchsorted(v_idx, m_idx)
+        gap_lens = v_idx[pos] - v_idx[pos - 1] - 1
+        fill = m_idx[gap_lens <= max_gap]
+        if len(fill) > 0:
+            for c in range(3):
+                out[fill, j, c] = np.interp(fill, v_idx, out[v_idx, j, c])
+    return out
+
+
 def mirror_3d(x):
+    """Exact left-right anatomical mirror for (T, 124, 3)."""
     out = x.copy()
     out[..., 0] *= -1.0
     lh, rh = out[..., 0:21, :].copy(), out[..., 21:42, :].copy()
@@ -65,6 +85,8 @@ def mirror_3d(x):
 
 
 def augment_one(x, log_len, rng):
+    """3D spatio-temporal augmentation for one clip x: (T, 124, 3)."""
+    x = repair_short_gaps(x, max_gap=3)
     T = x.shape[0]
     if rng.random() < 0.5:
         x = mirror_3d(x)
@@ -90,66 +112,104 @@ def augment_one(x, log_len, rng):
     return (x * mask).astype(np.float32), log_len
 
 
-def features_3d(x, log_lens):
-    """x: (N, T, 124, 3), log_lens: (N,) -> (N, T, 1006) features."""
-    N, T = x.shape[:2]
-    pos = x.reshape(N, T, 372)
-    lm_valid = (np.abs(x).sum(-1) > 0)
-    present = np.stack([
-        lm_valid[:, :, 0],
-        lm_valid[:, :, 21],
-        lm_valid[:, :, NOSE_IDX],
-    ], axis=-1).astype(np.float32)
+def features_3d_torch(x, log_lens):
+    """
+    Vectorized PyTorch 3D biomechanical feature extractor.
+    x: (B, T, 124, 3), log_lens: (B,) -> (B, T, 1504) grouped as [LeftHand | RightHand | PoseFace].
+    """
+    B, T = x.shape[:2]
+    lm_valid = x.abs().sum(dim=-1) > 0  # (B, T, 124)
+    present_l = lm_valid[:, :, 0:1].float()     # (B, T, 1)
+    present_r = lm_valid[:, :, 21:22].float()   # (B, T, 1)
+    present_n = lm_valid[:, :, NOSE_IDX:NOSE_IDX + 1].float()
 
-    lh, rh = x[:, :, 0:21, :], x[:, :, 21:42, :]
-    rel_l = (lh - lh[:, :, :1, :]) * present[:, :, 0, None, None]
-    rel_r = (rh - rh[:, :, :1, :]) * present[:, :, 1, None, None]
-    rel = np.concatenate([rel_l, rel_r], axis=2).reshape(N, T, 126)
+    # Masked 3D velocity and 2nd-order acceleration
+    both_v = (lm_valid[:, 1:] & lm_valid[:, :-1]).unsqueeze(-1)
+    vel = torch.zeros_like(x)
+    vel[:, 1:] = torch.where(both_v, x[:, 1:] - x[:, :-1], torch.zeros_like(x[:, 1:]))
 
-    scale_l = np.linalg.norm(rel_l[:, :, 9, :], axis=-1, keepdims=True)[..., None]
-    scale_r = np.linalg.norm(rel_r[:, :, 9, :], axis=-1, keepdims=True)[..., None]
-    norm_l = np.where(scale_l > 1e-3, rel_l / np.maximum(scale_l, 1e-3), 0.0)
-    norm_r = np.where(scale_r > 1e-3, rel_r / np.maximum(scale_r, 1e-3), 0.0)
-    norm_hand = np.concatenate([norm_l, norm_r], axis=2).reshape(N, T, 126)
+    both_a = (lm_valid[:, 2:] & lm_valid[:, 1:-1] & lm_valid[:, :-2]).unsqueeze(-1)
+    acc = torch.zeros_like(x)
+    acc[:, 2:] = torch.where(both_a, vel[:, 2:] - vel[:, 1:-1], torch.zeros_like(x[:, 2:]))
 
-    nose = x[:, :, NOSE_IDX, :]
-    l_to_nose = np.where((present[:, :, 0] > 0)[..., None] & (present[:, :, 2] > 0)[..., None],
-                         lh[:, :, 0, :] - nose, 0.0)
-    r_to_nose = np.where((present[:, :, 1] > 0)[..., None] & (present[:, :, 2] > 0)[..., None],
-                         rh[:, :, 0, :] - nose, 0.0)
-    face_rel = np.concatenate([l_to_nose, r_to_nose], axis=-1)
+    nose = x[:, :, NOSE_IDX, :]  # (B, T, 3)
 
-    both_valid = (lm_valid[:, 1:] & lm_valid[:, :-1])[..., None]
-    vel4 = np.zeros_like(x)
-    vel4[:, 1:] = np.where(both_valid, x[:, 1:] - x[:, :-1], 0.0)
-    vel = vel4.reshape(N, T, 372)
+    def hand_branch(sl, pres):
+        h_pos = x[:, :, sl, :]                         # (B, T, 21, 3)
+        h_vel = vel[:, :, sl, :].reshape(B, T, 63)
+        h_acc = acc[:, :, sl, :].reshape(B, T, 63)
+        rel = (h_pos - h_pos[:, :, :1, :]) * pres.unsqueeze(-1)
+        scale = torch.linalg.norm(rel[:, :, 9, :], dim=-1, keepdim=True).unsqueeze(-1)
+        norm_h = torch.where(scale > 1e-3, rel / scale.clamp_min(1e-3), torch.zeros_like(rel))
+        bones = (h_pos[:, :, BONE_CHILDREN, :] - h_pos[:, :, BONE_PARENTS, :]) * pres.unsqueeze(-1)
+        both_hn = (pres > 0) & (present_n > 0)
+        to_nose = torch.where(both_hn, h_pos[:, :, 0, :] - nose, torch.zeros_like(nose))
+        return torch.cat([
+            h_pos.reshape(B, T, 63),
+            rel.reshape(B, T, 63),
+            norm_h.reshape(B, T, 63),
+            bones.reshape(B, T, 60),
+            h_vel,
+            h_acc,
+            to_nose,
+            pres,
+        ], dim=-1)  # (B, T, 382)
 
-    dur = np.broadcast_to(log_lens[:, None, None], (N, T, 1)).astype(np.float32)
-    return np.concatenate([pos, rel, norm_hand, face_rel, vel, present, dur], axis=2).astype(np.float32)
+    lh_feat = hand_branch(slice(0, 21), present_l)
+    rh_feat = hand_branch(slice(21, 42), present_r)
+
+    pf_pos = x[:, :, 42:124, :].reshape(B, T, 246)
+    pf_vel = vel[:, :, 42:124, :].reshape(B, T, 246)
+    pf_acc = acc[:, :, 42:124, :].reshape(B, T, 246)
+    dur = log_lens[:, None, None].expand(B, T, 1)
+    pf_feat = torch.cat([pf_pos, pf_vel, pf_acc, present_n, dur], dim=-1)  # (B, T, 740)
+
+    return torch.cat([lh_feat, rh_feat, pf_feat], dim=-1)
 
 
-def compute_stats_chunked(X, lengths, idx_arr, chunk=512):
-    """Compute feature mean/std in small 512-clip chunks to keep RAM minimal."""
+def compute_stats_streaming(X_mmap, lengths, idx_arr, dev, chunk=512):
+    """Stream 512-clip chunks from disk memmap so peak RAM stays under 200 MB."""
     n_total = 0
     feat_sum = None
     feat_sq_sum = None
-    for i in range(0, len(idx_arr), chunk):
-        sub = idx_arr[i:i + chunk]
-        f = features_3d(X[sub], lengths[sub]).astype(np.float64)
-        if feat_sum is None:
-            feat_sum = np.zeros((1, f.shape[1], f.shape[2]), dtype=np.float64)
-            feat_sq_sum = np.zeros((1, f.shape[1], f.shape[2]), dtype=np.float64)
-        feat_sum += f.sum(axis=0, keepdims=True)
-        feat_sq_sum += (f ** 2).sum(axis=0, keepdims=True)
-        n_total += len(f)
-    mu = (feat_sum / n_total).astype(np.float32)
-    var = np.maximum(feat_sq_sum / n_total - (feat_sum / n_total) ** 2, 0.0)
-    sd = (np.sqrt(var) + 1e-6).astype(np.float32)
+    with torch.no_grad():
+        for i in range(0, len(idx_arr), chunk):
+            sub = idx_arr[i:i + chunk]
+            xb = np.stack([repair_short_gaps(np.array(X_mmap[j], dtype=np.float32).reshape(32, 124, 3)) for j in sub])
+            lb = lengths[sub]
+            f = features_3d_torch(torch.tensor(xb, device=dev), torch.tensor(lb, device=dev)).double()
+            if feat_sum is None:
+                feat_sum = torch.zeros((1, f.shape[1], f.shape[2]), dtype=torch.float64, device=dev)
+                feat_sq_sum = torch.zeros((1, f.shape[1], f.shape[2]), dtype=torch.float64, device=dev)
+            feat_sum += f.sum(dim=0, keepdim=True)
+            feat_sq_sum += (f ** 2).sum(dim=0, keepdim=True)
+            n_total += len(f)
+
+    mu = (feat_sum / n_total).float().cpu().numpy()
+    var = torch.clamp(feat_sq_sum / n_total - (feat_sum / n_total) ** 2, min=0.0)
+    sd = (torch.sqrt(var) + 1e-6).float().cpu().numpy()
     return mu, sd
 
 
+# ------------------------------------------------------------------ Multi-Branch Conformer
+class SqueezeExcite1d(nn.Module):
+    def __init__(self, dim, reduction=4):
+        super().__init__()
+        self.fc = nn.Sequential(
+            nn.Linear(dim, dim // reduction),
+            nn.SiLU(),
+            nn.Linear(dim // reduction, dim),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x):
+        # x: (B, C, T)
+        w = self.fc(x.mean(dim=-1)).unsqueeze(-1)
+        return x * w
+
+
 class ConformerBlock(nn.Module):
-    def __init__(self, dim, heads=4, kernel_size=5, dropout=0.25):
+    def __init__(self, dim, heads=4, kernel_size=5, dropout=0.15):
         super().__init__()
         self.conv_norm = nn.LayerNorm(dim)
         self.conv_mod = nn.Sequential(
@@ -158,6 +218,7 @@ class ConformerBlock(nn.Module):
             nn.Conv1d(dim, dim, kernel_size=kernel_size, padding=kernel_size // 2, groups=dim),
             nn.BatchNorm1d(dim),
             nn.SiLU(),
+            SqueezeExcite1d(dim),
             nn.Conv1d(dim, dim, kernel_size=1),
             nn.Dropout(dropout),
         )
@@ -191,94 +252,71 @@ class AttentionPool1d(nn.Module):
         return (h * torch.softmax(self.score(h), dim=1)).sum(dim=1)
 
 
-class ASLConformer(nn.Module):
-    def __init__(self, n_in, n_classes, dim=DIM, layers=3, dropout=0.25):
+class MultiBranchASLConformer(nn.Module):
+    def __init__(self, n_classes, dim=DIM, layers=3, dropout=0.15):
         super().__init__()
-        self.inp = nn.Sequential(
-            nn.Linear(n_in, dim),
+        b_dim = 96
+        self.lh_stem = nn.Sequential(nn.Linear(LH_DIM, b_dim), nn.LayerNorm(b_dim), nn.GELU())
+        self.rh_stem = nn.Sequential(nn.Linear(RH_DIM, b_dim), nn.LayerNorm(b_dim), nn.GELU())
+        self.pf_stem = nn.Sequential(nn.Linear(PF_DIM, b_dim), nn.LayerNorm(b_dim), nn.GELU())
+
+        self.fuse = nn.Sequential(
+            nn.Linear(b_dim * 3, dim),
             nn.LayerNorm(dim),
             nn.GELU(),
-            nn.Dropout(0.2),
+            nn.Dropout(dropout),
         )
         self.pos_emb = nn.Parameter(torch.zeros(1, 32, dim))
         nn.init.trunc_normal_(self.pos_emb, std=0.02)
+
         self.blocks = nn.ModuleList([
             ConformerBlock(dim, heads=4, kernel_size=5, dropout=dropout) for _ in range(layers)
         ])
         self.attn_pool = AttentionPool1d(dim)
         self.head = nn.Sequential(
             nn.LayerNorm(dim * 3),
-            nn.Dropout(0.45),
+            nn.Dropout(dropout),
             nn.Linear(dim * 3, n_classes),
         )
 
-    def forward(self, x):
-        h = self.inp(x) + self.pos_emb
+    def forward(self, x, lh_mask, rh_mask):
+        lh = self.lh_stem(x[:, :, :LH_DIM]) * lh_mask
+        rh = self.rh_stem(x[:, :, LH_DIM:LH_DIM + RH_DIM]) * rh_mask
+        pf = self.pf_stem(x[:, :, LH_DIM + RH_DIM:])
+
+        h = self.fuse(torch.cat([lh, rh, pf], dim=-1)) + self.pos_emb
         for blk in self.blocks:
             h = blk(h)
         pooled = torch.cat([h.mean(1), h.max(1).values, self.attn_pool(h)], dim=1)
         return self.head(pooled)
 
 
-def predict_probs(model, X, lengths, idx_arr, mu_t, sd_t, dev, batch_size=256, time_idx=None, len_scale=1.0):
+def set_dropout_rate(model, p):
+    """Adjust all Dropout and MultiheadAttention dropout rates dynamically."""
+    for mod in model.modules():
+        if isinstance(mod, nn.Dropout):
+            mod.p = p
+        elif isinstance(mod, nn.MultiheadAttention):
+            mod.dropout = p
+
+
+def predict_probs(model, X_mmap, lengths, idx_arr, mu_t, sd_t, dev, batch_size=256, time_idx=None, len_scale=1.0):
     model.eval()
     out = []
     with torch.no_grad():
         for i in range(0, len(idx_arr), batch_size):
             sub = idx_arr[i:i + batch_size]
-            xb = X[sub] if time_idx is None else X[sub][:, time_idx]
+            xb = np.stack([repair_short_gaps(np.array(X_mmap[j], dtype=np.float32).reshape(32, 124, 3)) for j in sub])
+            if time_idx is not None:
+                xb = xb[:, time_idx]
             lb = lengths[sub] if len_scale == 1.0 else np.log1p(np.expm1(lengths[sub]) * len_scale).astype(np.float32)
-            fb = (torch.tensor(features_3d(xb, lb), device=dev) - mu_t) / sd_t
-            out.append(torch.softmax(model(fb), 1).cpu())
+
+            xt = torch.tensor(xb, device=dev)
+            lh_mask = (xt[:, :, 0:1, :].abs().sum(dim=-1) > 0).float()
+            rh_mask = (xt[:, :, 21:22, :].abs().sum(dim=-1) > 0).float()
+            fb = (features_3d_torch(xt, torch.tensor(lb, device=dev)) - mu_t) / sd_t
+            out.append(torch.softmax(model(fb, lh_mask, rh_mask), 1).cpu())
     return torch.cat(out).numpy()
-
-
-def load_50_class_dataset():
-    cache_x = "processed/X_50.npy"
-    cache_meta = "processed/meta_50.npz"
-    cache_labels = "processed/labels_50.json"
-
-    if os.path.exists(cache_x) and os.path.exists(cache_meta) and os.path.exists(cache_labels):
-        print("Loading cached 50-class dataset from processed/X_50.npy...", flush=True)
-        X = np.load(cache_x).reshape(-1, 32, 124, 3)
-        meta = np.load(cache_meta)
-        labels = json.load(open(cache_labels))
-        return X, meta["lengths"], meta["y"], meta["pid"], labels
-
-    print("Extracting 50 target classes from processed/X.npy in 1,000-row chunks (one-time)...", flush=True)
-    X_mmap = np.load("processed/X.npy", mmap_mode="r")
-    if X_mmap.shape[-1] != 372:
-        raise SystemExit(f"Expected X.npy with 372 features/frame, got {X_mmap.shape}. Run preprocess.py first.")
-
-    lengths_all = np.load("processed/lengths.npy")
-    y_all = np.load("processed/y.npy")
-    pid_all = np.load("processed/participants.npy")
-    orig_labels = json.load(open("processed/labels.json"))
-
-    target_set = set(TARGET_SIGNS)
-    labels = sorted([lbl for lbl in orig_labels if lbl in target_set])
-    remap = {orig_labels.index(lbl): new_i for new_i, lbl in enumerate(labels)}
-
-    keep_rows = np.flatnonzero(np.isin(y_all, list(remap.keys())))
-    X = np.empty((len(keep_rows), 32, 372), dtype=np.float32)
-    for s in range(0, len(keep_rows), 1000):
-        sl = slice(s, min(s + 1000, len(keep_rows)))
-        X[sl] = X_mmap[keep_rows[sl]]
-
-    del X_mmap
-    gc.collect()
-
-    lengths = lengths_all[keep_rows].astype(np.float32)
-    y = np.array([remap[int(old_y)] for old_y in y_all[keep_rows]], dtype=np.int64)
-    pid = pid_all[keep_rows].astype(np.int64)
-
-    np.save(cache_x, X)
-    np.savez(cache_meta, lengths=lengths, y=y, pid=pid)
-    with open(cache_labels, "w") as fh:
-        json.dump(labels, fh)
-
-    print(f"Saved cached 50-class subset ({len(y)} clips) to {cache_x}", flush=True)
-    return X.reshape(-1, 32, 124, 3), lengths, y, pid, labels
 
 
 def main():
@@ -289,27 +327,32 @@ def main():
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"device: {dev} | cpu threads: {torch.get_num_threads()}", flush=True)
 
-    X, lengths, y, pid, labels = load_50_class_dataset()
+    X_mmap = np.load("processed/X.npy", mmap_mode="r")
+    if X_mmap.shape[-1] != 372:
+        raise SystemExit(f"Expected X.npy with 372 features/frame, got {X_mmap.shape}. Run 124-lm preprocess.py first.")
+
+    lengths = np.load("processed/lengths.npy").astype(np.float32)
+    y = np.load("processed/y.npy").astype(np.int64)
+    pid = np.load("processed/participants.npy").astype(np.int64)
+    labels = json.load(open("processed/labels.json"))
     n_cls = len(labels)
 
     tr, va, te = split_signers(pid, SEED)
     tr_idx = np.flatnonzero(tr)
     va_idx = np.flatnonzero(va)
     te_idx = np.flatnonzero(te)
-    print(f"classes: {n_cls} | train {len(tr_idx)} | val {len(va_idx)} | test {len(te_idx)} examples", flush=True)
+    print(f"classes: {n_cls} (all Kaggle signs) | train {len(tr_idx)} | val {len(va_idx)} | test {len(te_idx)}", flush=True)
 
-    print("Computing feature mean/std...", flush=True)
-    mu, sd = compute_stats_chunked(X, lengths, tr_idx, chunk=512)
+    print("Computing streaming feature mean/std...", flush=True)
+    mu, sd = compute_stats_streaming(X_mmap, lengths, tr_idx, dev, chunk=512)
     mu_t = torch.tensor(mu, dtype=torch.float32, device=dev)
     sd_t = torch.tensor(sd, dtype=torch.float32, device=dev)
 
-    ytr = y[tr_idx]
-    yva = y[va_idx]
-    yte = y[te_idx]
+    ytr, yva, yte = y[tr_idx], y[va_idx], y[te_idx]
     counts = np.bincount(ytr, minlength=n_cls).astype(np.float32)
     w = (counts.max() / np.maximum(counts, 1)) ** 0.5
 
-    model = ASLConformer(mu.shape[2], n_cls, dim=DIM).to(dev)
+    model = MultiBranchASLConformer(n_cls, dim=DIM, dropout=0.10).to(dev)
     loss_fn = nn.CrossEntropyLoss(weight=torch.tensor(w, device=dev), label_smoothing=0.1)
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=2e-2)
     sched = torch.optim.lr_scheduler.OneCycleLR(
@@ -320,16 +363,31 @@ def main():
     print("Starting training...", flush=True)
     best_f1, best_state = -1.0, None
     for ep in range(1, EPOCHS + 1):
+        # Late dropout schedule: low early to lock finger shape, higher late to prevent signer overfitting
+        if ep == 1:
+            set_dropout_rate(model, 0.10)
+        elif ep == 21:
+            set_dropout_rate(model, 0.25)
+        elif ep == 46:
+            set_dropout_rate(model, 0.35)
+
         model.train()
         perm = rng.permutation(len(tr_idx))
         last_loss = 0.0
         for i in range(0, len(perm), BATCH):
             b = perm[i:i + BATCH]
             batch_rows = tr_idx[b]
-            aug_pairs = [augment_one(X[j], lengths[j], rng) for j in batch_rows]
+            aug_pairs = [
+                augment_one(np.array(X_mmap[j], dtype=np.float32).reshape(32, 124, 3), lengths[j], rng)
+                for j in batch_rows
+            ]
             bx = np.stack([p[0] for p in aug_pairs])
             bl = np.array([p[1] for p in aug_pairs], dtype=np.float32)
-            fb = (torch.tensor(features_3d(bx, bl), device=dev) - mu_t) / sd_t
+
+            xt = torch.tensor(bx, device=dev)
+            lh_mask = (xt[:, :, 0:1, :].abs().sum(dim=-1) > 0).float()
+            rh_mask = (xt[:, :, 21:22, :].abs().sum(dim=-1) > 0).float()
+            fb = (features_3d_torch(xt, torch.tensor(bl, device=dev)) - mu_t) / sd_t
             yb = yt[b]
 
             opt.zero_grad()
@@ -337,10 +395,12 @@ def main():
                 lam = float(rng.beta(MIXUP_ALPHA, MIXUP_ALPHA))
                 mix_idx = torch.randperm(len(b), device=dev)
                 fb = lam * fb + (1.0 - lam) * fb[mix_idx]
-                logits = model(fb)
+                lh_mask = torch.maximum(lh_mask, lh_mask[mix_idx])
+                rh_mask = torch.maximum(rh_mask, rh_mask[mix_idx])
+                logits = model(fb, lh_mask, rh_mask)
                 loss = lam * loss_fn(logits, yb) + (1.0 - lam) * loss_fn(logits, yb[mix_idx])
             else:
-                loss = loss_fn(model(fb), yb)
+                loss = loss_fn(model(fb, lh_mask, rh_mask), yb)
 
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -348,21 +408,32 @@ def main():
             sched.step()
             last_loss = loss.item()
 
-        p = predict_probs(model, X, lengths, va_idx, mu_t, sd_t, dev).argmax(1)
+        p = predict_probs(model, X_mmap, lengths, va_idx, mu_t, sd_t, dev).argmax(1)
         f1 = f1_score(yva, p, average="macro")
         if f1 > best_f1:
             best_f1 = f1
             best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-            torch.save({"state": best_state, "mu": mu, "sd": sd, "labels": labels, "dim": DIM}, "conformer_model.pt")
+            torch.save({
+                "state": best_state,
+                "mu": mu,
+                "sd": sd,
+                "labels": labels,
+                "dim": DIM,
+                "arch": "MultiBranchASLConformer",
+            }, "conformer_model.pt")
         if ep % 5 == 0 or ep == 1:
             print(f"epoch {ep:2d}  loss {last_loss:.3f}  val acc {accuracy_score(yva, p):.3f}  "
                   f"val macro-F1 {f1:.3f}  ({(time.time()-t0)/60:.1f}m)", flush=True)
 
     model.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
-    idx_tta = np.linspace(1, 30, 32).round().astype(int)
-    prob_orig = predict_probs(model, X, lengths, te_idx, mu_t, sd_t, dev)
-    prob_crop = predict_probs(model, X, lengths, te_idx, mu_t, sd_t, dev, time_idx=idx_tta, len_scale=30.0 / 32.0)
-    prob = 0.5 * (prob_orig + prob_crop)
+
+    # 3-view Test-Time Augmentation: original + center crop + slight left/right temporal shift
+    idx_center = np.linspace(1, 30, 32).round().astype(int)
+    idx_shift = np.linspace(0, 29, 32).round().astype(int)
+    prob_orig = predict_probs(model, X_mmap, lengths, te_idx, mu_t, sd_t, dev)
+    prob_center = predict_probs(model, X_mmap, lengths, te_idx, mu_t, sd_t, dev, time_idx=idx_center, len_scale=30.0 / 32.0)
+    prob_shift = predict_probs(model, X_mmap, lengths, te_idx, mu_t, sd_t, dev, time_idx=idx_shift, len_scale=30.0 / 32.0)
+    prob = (0.50 * prob_orig) + (0.30 * prob_center) + (0.20 * prob_shift)
     pred = prob.argmax(1)
 
     top3 = np.mean([yte[i] in np.argsort(prob[i])[-3:] for i in range(len(yte))])
@@ -370,8 +441,9 @@ def main():
 
     present = sorted(set(yte) | set(pred))
     names = [labels[i] for i in present]
-    print(f"\nTEST  top-1 acc {accuracy_score(yte, pred):.3f}   top-3 acc {top3:.3f}   top-5 acc {top5:.3f}   "
-          f"macro-F1 {f1_score(yte, pred, average='macro'):.3f}   (best val macro-F1 {best_f1:.3f})\n", flush=True)
+    print(f"\nTEST (250 classes)  top-1 acc {accuracy_score(yte, pred):.3f}   top-3 acc {top3:.3f}   "
+          f"top-5 acc {top5:.3f}   macro-F1 {f1_score(yte, pred, average='macro'):.3f}   "
+          f"(best val macro-F1 {best_f1:.3f})\n", flush=True)
 
     report = classification_report(yte, pred, labels=present, target_names=names, zero_division=0)
     with open("conformer_classification_report.txt", "w") as fh:
@@ -386,12 +458,12 @@ def main():
             if r != c and cm[r, c] > 0:
                 pairs.append((cm[r, c], names[r], names[c]))
     pairs.sort(reverse=True)
-    print("Top 15 confused sign pairs (true -> predicted):")
-    for cnt, t_name, p_name in pairs[:15]:
+    print("Top 20 confused sign pairs (true -> predicted):")
+    for cnt, t_name, p_name in pairs[:20]:
         print(f"  {t_name:14s} -> {p_name:14s} ({cnt})")
 
-    print(f"\nsaved conformer_model.pt (50 classes), conformer_classification_report.txt, "
-          f"and conformer_confusion_matrix.csv in {(time.time() - t0)/60:.1f} min")
+    print(f"\nsaved conformer_model.pt (250 classes), conformer_classification_report.txt, "
+          f"and conformer_confusion_matrix.csv in {(time.time() - t0)/60:.1f} min", flush=True)
 
 
 if __name__ == "__main__":
