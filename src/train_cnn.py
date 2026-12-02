@@ -1,18 +1,12 @@
-"""
-train_cnn.py  -  1D-CNN on ASL landmark sequences, with augmentation.
+# Trains 1D-CNN on 10 ASL signs for model comparison
+#Run after preprocess.py, from the project root:    python src/train_cnn.py
 
-Run after preprocess.py, from the project root:
-    python src/train_cnn.py
-
-Uses the exact same signer split, features, and augmentation as train_gru.py
-for an apples-to-apples comparison against Random Forest and Bi-GRU.
-"""
 import json
 import numpy as np
 from sklearn.metrics import accuracy_score, f1_score, classification_report, confusion_matrix
 
 SEED = 0
-EPOCHS = 80
+EPOCHS = 120
 BATCH = 64
 LR = 2e-3
 
@@ -179,7 +173,8 @@ def main():
                   f"val macro-F1 {f1:.3f}")
 
     model.load_state_dict(best_state)
-    prob = predict(Fte)
+    Fte_mir = norm(features(mirror(X[te])))
+    prob = 0.5 * (predict(Fte) + predict(Fte_mir))
     pred = prob.argmax(1)
     yte = y[te]
     present = sorted(set(yte) | set(pred))
