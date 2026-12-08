@@ -34,12 +34,16 @@ webcam video -> MediaPipe landmarks -> preprocessing -> classifier -> word on sc
 | `preprocess.py` | Turns the downloaded parquet files into fixed-size arrays in `processed/` |
 | `train_baseline.py` | Random forest baseline (the number to beat) |
 | `train_gru.py` | Bidirectional GRU with augmentation |
+| `train_cnn.py` | 1D temporal CNN on the 48-landmark x/y input, with augmentation and test-time augmentation (our best model so far) |
+| `preprocess_more.py` | Optional: writes a 143-landmark x/y/z version of the data to `processed_more/` for landmark experiments |
+| `train_cnn_more.py` | The same 1D-CNN on a selectable landmark set (`--variant`, `--seed`, `--list`) |
+| `EXPERIMENTS_SUMMARY.md` | Full write-up of the 1D-CNN depth and face/pose landmark experiments |
 | `demo_webcam.py` | Real-time webcam demo (needs `preprocess.py`, `train_gru.py` and a trained `gru_model.pt`) |
 | `best_words.py` | Picks the words a model is best at, for demos with many words |
 | `.gitignore` | Keeps data, models and tokens out of git |
 
 Not committed (created locally by the scripts): `train.csv`, `subset.csv`, `data/`, `processed/`,
-`gru_model.pt`, `*_confusion_matrix.csv`.
+`processed_more/`, `gru_model.pt`, `cnn_model.pt`, `*_confusion_matrix.csv`.
 
 ## Setup (Windows PowerShell)
 
@@ -96,12 +100,25 @@ python preprocess.py
 Writes `processed/X.npy`, `y.npy`, `participants.npy` and `labels.json`. Check that the printed
 "examples per class" looks right.
 
+Optional, only needed for `train_cnn_more.py` (the landmark experiments):
+
+```powershell
+python preprocess_more.py
+```
+
+Writes `processed_more/X.npy` with shape `(N, 32, 143, 3)`: x, y and z for both hands, 25 pose points and 76
+face points. Labels and signers are identical to `processed/`, and `processed/` is left untouched.
+
 ### 5. Train
 
 ```powershell
 python train_baseline.py
 python train_gru.py
+python train_cnn.py
 ```
+
+`train_cnn.py` takes about 3.5 minutes on a CUDA GPU (much longer on CPU). It writes
+`cnn_classification_report.txt`, `cnn_confusion_matrix.csv` and `cnn_model.pt`.
 
 ## The data
 
@@ -149,6 +166,18 @@ Output shapes: `X` is `(N, 32, 96)`, where 96 = 48 landmarks x 2 coordinates.
   (landmarks relative to each wrist) and motion features (frame differences). Each epoch applies
   augmentation: left/right mirroring, rotation, scale, shift, time stretch and noise. Also prints a
   confidence-threshold table (low-confidence predictions become `other`).
+- **1D-CNN** (`train_cnn.py`): temporal convolutional network on the same 48 landmarks.
+  - *Features (278 per frame):* positions (96), hand shape relative to each wrist (84), frame-to-frame
+    motion (96) and a hand-present flag per hand (2).
+  - *Architecture:* three Conv1d blocks over time (128, 256, 256 channels; kernel sizes 3, 3, 5; BatchNorm,
+    ReLU, dropout), then mean and max pooling over time, then a linear classifier.
+  - *Training:* 120 epochs, AdamW with a OneCycle learning-rate schedule, label smoothing 0.1 and class
+    weights. Augmentation: left/right mirroring, time crop and stretch, rotation, scale, shift and noise.
+    Best epoch chosen on validation macro-F1 only.
+  - *Test-time augmentation:* averages predictions over 4 temporal crops, each with and without mirroring.
+- **1D-CNN landmark experiments** (`train_cnn_more.py`): the same model, training and evaluation, with only
+  the input landmarks changed: adding depth (z), more pose points and 76 face points. None beat the
+  48-landmark x/y input (see Results). Details and commands to reproduce are in `EXPERIMENTS_SUMMARY.md`.
 
 ## Evaluation rules (please follow these so results are comparable)
 
@@ -170,6 +199,10 @@ Fill this table in as experiments finish. Keep the settings next to each number.
 | Random forest baseline | 50 | 0.345 | 0.353 | 5 held-out signers; `other` recall was low |
 | GRU (BiGRU, 278 features, augmentation) | 50 | TBD | TBD | Model used in the webcam demo; 4 held-out signers |
 | GRU | ~400 | TBD | TBD | |
+| 1D-CNN (`train_cnn.py`) | ~400 | 0.825 | 0.844 | `SEED = 0` split, 4 held-out signers (981 clips), with TTA |
+| 1D-CNN, mean of 3 signer splits | ~400 | 0.785 ± 0.034 | 0.807 ± 0.033 | Seeds 0, 1, 2; the more realistic estimate |
+| 1D-CNN + depth (z) | ~400 | 0.781 | 0.801 | Seed 0 only; no gain over x/y |
+| 1D-CNN + depth + face/pose (143 landmarks) | ~400 | 0.772 ± 0.011 | 0.789 ± 0.010 | Seeds 0, 1, 2; no gain |
 
 GRU recall by word on held-out signers (the webcam-demo words; the test set is small, so each value is rough):
 
@@ -183,6 +216,33 @@ GRU recall by word on held-out signers (the webcam-demo words; the test set is s
 
 Note: the random forest held out 5 signers and the GRU held out 4, so they are not scored on exactly the same
 people. Use the same test fraction in both scripts for a strict comparison.
+
+1D-CNN recall by word on held-out signers (`train_cnn.py`, about 400 clips per word):
+
+| Word | Recall, seed 0 | Mean recall, seeds 0-2 |
+|---|---|---|
+| please | 0.93 | 0.91 |
+| cat | 0.91 | 0.82 |
+| yes | 0.90 | 0.91 |
+| thankyou | 0.89 | 0.83 |
+| no | 0.87 | 0.88 |
+| drink | 0.84 | 0.74 |
+| other | 0.83 | 0.75 |
+| pizza | 0.79 | 0.68 |
+| hello | 0.78 | 0.76 |
+| wait | 0.76 | 0.82 |
+| look | 0.61 | 0.64 |
+
+Notes on the 1D-CNN numbers:
+
+- **Seed matters more than the variants do.** The same model scores 0.778 to 0.843 macro-F1 depending on
+  which signers are held out. The 0.825 / 0.844 headline is the most favourable split; the 3-split mean is
+  the better estimate of how it will do on new people.
+- **More landmarks did not help.** Depth alone lowered both validation and test scores (MediaPipe z is
+  noisy). Adding face and more pose points helped signs made near the face (`hello`, `cat`) but hurt
+  `look`, `pizza` and `wait`; with only 14 training signers the 3.5x larger input likely overfits.
+- The 1D-CNN uses about 400 clips per word and holds out 4 signers, so it is not directly comparable to the
+  50-per-word random forest and GRU rows above.
 
 ## Running the live demo
 
