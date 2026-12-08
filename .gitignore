@@ -7,6 +7,7 @@ access_token
 # Data (large; each teammate downloads it with download_data.py)
 data/
 processed/
+processed_more/
 train.csv
 subset.csv
 failed.csv
