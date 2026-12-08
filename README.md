@@ -37,6 +37,8 @@ webcam video -> MediaPipe landmarks -> preprocessing -> classifier -> word on sc
 | `preprocess.py` | Turns the downloaded parquet files into fixed-size arrays in `processed/` |
 | `train_baseline.py` | Random forest baseline (the number to beat) |
 | `train_gru.py` | Bidirectional GRU with augmentation |
+| `demo_webcam.py` | Real-time webcam demo (needs `preprocess.py`, `train_gru.py` and a trained `gru_model.pt`) |
+| `best_words.py` | Picks the words a model is best at, for demos with many words |
 | `.gitignore` | Keeps data, models and tokens out of git |
 
 Not committed (created locally by the scripts): `train.csv`, `subset.csv`, `data/`, `processed/`,
@@ -78,8 +80,10 @@ in the repo folder.
 python download_data.py
 ```
 
-With the default settings this fetches about 3,400 files for our 10 words plus 1,200 `other` files, roughly
-3 GB. It takes a while, retries on dropped connections, and is safe to re-run: it skips files it already
+With the default settings this fetches up to 400 files per target word (the dataset has roughly 300 to 415 per
+word) plus 5 files from each of the other 240 signs for the `other` class (1,200 files), a few GB in total.
+Lower `PER_SIGN` in `download_data.py` for a faster, smaller download (our webcam-demo model used about 50 per
+word). It takes a while, retries on dropped connections, and is safe to re-run: it skips files it already
 has. Check progress from a second window:
 
 ```powershell
@@ -167,8 +171,55 @@ Fill this table in as experiments finish. Keep the settings next to each number.
 | Model | Data per word | Test accuracy | Test macro-F1 | Notes |
 |---|---|---|---|---|
 | Random forest baseline | 50 | 0.345 | 0.353 | 5 held-out signers; `other` recall was low |
-| GRU | 50 | TBD | TBD | |
+| GRU (BiGRU, 278 features, augmentation) | 50 | TBD | TBD | Model used in the webcam demo; 4 held-out signers |
 | GRU | ~400 | TBD | TBD | |
+
+GRU recall by word on held-out signers (the webcam-demo words; the test set is small, so each value is rough):
+
+| Word | Correct / test clips | Recall |
+|---|---|---|
+| yes | 8 / 9 | 89% |
+| please | 7 / 8 | 88% |
+| hello | 7 / 9 | 78% |
+| thank you | 5 / 10 | 50% |
+| wait | 3 / 11 | 27% |
+
+Note: the random forest held out 5 signers and the GRU held out 4, so they are not scored on exactly the same
+people. Use the same test fraction in both scripts for a strict comparison.
+
+## Running the live demo
+
+`demo_webcam.py` reads the webcam, extracts landmarks with MediaPipe, and prints recognized words on screen.
+It needs `preprocess.py`, `train_gru.py` and a trained `gru_model.pt` in the same folder.
+
+**MediaPipe has two constraints:** it does not publish packages for Python 3.13, and the
+`mp.solutions.holistic` API we use was removed in MediaPipe 0.10.31. So the demo needs Python 3.12 or
+older and an older MediaPipe, in its own virtual environment (the training scripts can stay on any Python):
+
+```powershell
+py -3.12 -m venv demo_env          # needs Python 3.12 installed from python.org
+.\demo_env\Scripts\Activate.ps1
+python -m pip install "mediapipe==0.10.21" opencv-python torch scikit-learn pandas pyarrow numpy
+python demo_webcam.py
+```
+
+If pip complains about conflicting `numpy` versions, install `"numpy<2"`. If you cannot get Python 3.12, ask
+the team: only one person needs a working demo environment.
+
+Controls: `q` quit, `m` flip the camera image, `c` clear the transcript, `s` save a snapshot picture 4 seconds
+later (time to raise your hands; saved as `snapshot_<number>.png`). Press `m` to try both orientations
+and keep the one where the guesses look right (see "Live demo notes" below). Settings at the top of the file
+(`CONF_THRESHOLD`, `WINDOW_FRAMES`, `COOLDOWN_S`) control how eager the demo is to print a word.
+
+The demo recognizes one isolated word at a time. It does not translate sentences. A word is shown only when its
+probability is at least 0.7 and it wins 3 of the last 5 predictions; the same word can repeat only after the
+hands have been lowered.
+
+**Large-vocabulary models (for example the 250-class model):** run `python best_words.py 40` in the folder with
+`gru_classification_report.txt` to list the words the model is best at, paste the printed `ALLOWED_WORDS` list into
+`demo_webcam.py`, and the demo will only choose from those words and reject signs that are off the list. Remove
+one word from any pair that the training output lists as often confused. The demo must use the same
+`train_gru.py` that trained the `gru_model.pt` it loads.
 
 ## Live demo notes
 
