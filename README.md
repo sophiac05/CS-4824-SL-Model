@@ -4,9 +4,6 @@ Real-time American Sign Language (ASL) word recognition from a webcam. A webcam 
 into hand and body landmarks with MediaPipe, and a machine learning model classifies the sign into
 a word shown as text.
 
-**Current scope:** a small fixed vocabulary (10 words) plus an `other` class for anything else.
-Open-vocabulary, sentence-level translation is future work, not a goal of this phase.
-
 ```
 webcam video -> MediaPipe landmarks -> preprocessing -> classifier -> word on screen
 ```
