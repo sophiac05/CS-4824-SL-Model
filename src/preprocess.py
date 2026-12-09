@@ -16,7 +16,7 @@ import pandas as pd
 
 # ---- settings: keep SIGNS identical to the list in process.py ----
 SIGNS = ["hello", "thankyou", "please", "yes", "no",
-         "drink", "look", "wait", "cat", "pizza"]
+         "drink", "look", "wait", "cat", "pizza","apple", "bed"]
 T = 32                      # frames per sequence after resampling
 DATA_DIR = "data"
 OUT_DIR = "processed"

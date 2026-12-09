@@ -19,7 +19,7 @@ import pandas as pd
 
 # ---- settings (keep SIGNS identical to preprocess.py) ----
 SIGNS = ["hello", "thankyou", "please", "yes", "no",
-         "drink", "look", "wait", "cat", "pizza"]
+         "drink", "look", "wait", "cat", "pizza","apple", "bed"]
 PER_SIGN = 400          # examples per target word (dataset has ~300-415 each)
 OTHER_PER_SIGN = 5      # examples from every OTHER sign, for the "other" class
 DATA_DIR = "data"
