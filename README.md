@@ -1,4 +1,4 @@
-# ASL Word Recognition (CS 4824 Machine Learning Project)
+# ASL Word Recognition (CS 4824 Machine Learning Project) 
 
 Real-time American Sign Language (ASL) word recognition from a webcam. A webcam feed is turned
 into hand and body landmarks with MediaPipe, and a machine learning model classifies the sign into
