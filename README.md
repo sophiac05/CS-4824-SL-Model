@@ -37,7 +37,6 @@ webcam video -> MediaPipe landmarks -> preprocessing -> classifier -> word on sc
 | `train_cnn.py` | 1D temporal CNN on the 48-landmark x/y input, with augmentation and test-time augmentation (our best model so far) |
 | `preprocess_more.py` | Optional: writes a 143-landmark x/y/z version of the data to `processed_more/` for landmark experiments |
 | `train_cnn_more.py` | The same 1D-CNN on a selectable landmark set (`--variant`, `--seed`, `--list`) |
-| `EXPERIMENTS_SUMMARY.md` | Full write-up of the 1D-CNN depth and face/pose landmark experiments |
 | `demo_webcam.py` | Real-time webcam demo (needs `preprocess.py`, `train_gru.py` and a trained `gru_model.pt`) |
 | `best_words.py` | Picks the words a model is best at, for demos with many words |
 | `.gitignore` | Keeps data, models and tokens out of git |
